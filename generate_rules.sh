@@ -35,14 +35,12 @@ process_rules() {
     local infile="$1"
     local drop_log="$2"
 
-    # 第一步：编码/符号级预处理（BOM、CR、全角逗号、UTF-8 项目符号）
     LC_ALL=C sed -E \
         -e '1s/^\xef\xbb\xbf//' \
         -e 's/\r$//' \
         -e 's/\xef\xbc\x8c/,/g' \
         -e 's/^[[:space:]]*\xe2\x80\xa2[[:space:]]+//' \
         "$infile" | \
-    # 第二步：列解析、策略剥离、严格校验（兼容 mawk / gawk / BSD awk）
     LC_ALL=C awk -v sq="'" -v drop_log="$drop_log" '
     BEGIN {
         alias["HOST"]         = "DOMAIN"
@@ -154,6 +152,37 @@ process_rules() {
         return ""
     }
 
+    function parse_logic_expr(rest,    i, len, ch, depth, end_pos, expr, tail) {
+        if (substr(rest, 1, 1) != "(") return ""
+        len = length(rest)
+        depth = 0
+        end_pos = 0
+        for (i = 1; i <= len; i++) {
+            ch = substr(rest, i, 1)
+            if (ch == "(") {
+                depth++
+            } else if (ch == ")") {
+                depth--
+                if (depth < 0) return ""
+                if (depth == 0) {
+                    end_pos = i
+                    break
+                }
+            }
+        }
+        if (end_pos == 0 || depth != 0) return ""
+        tail = trim(substr(rest, end_pos + 1))
+        # 允许尾部为空或紧跟 ",策略名"，拦截缺失外层括号的异常写法
+        if (tail != "" && (substr(tail, 1, 1) != "," || index(tail, "(") > 0 || index(tail, ")") > 0)) {
+            return ""
+        }
+        expr = substr(rest, 1, end_pos)
+        gsub(/[[:space:]]*,[[:space:]]*/, ",", expr)
+        gsub(/\([[:space:]]+/, "(", expr)
+        gsub(/[[:space:]]+\)/, ")", expr)
+        return expr
+    }
+
     {
         raw = $0
         s = raw
@@ -173,7 +202,9 @@ process_rules() {
         s = trim(s)
         if (s == "" || s ~ /^(#|\/\/|;)/) next
 
-        if (index(s, ",") == 0) {
+        # 情况 1：纯文本裸规则
+        idx = index(s, ",")
+        if (idx == 0) {
             if (substr(s, 1, 2) == "+." || substr(s, 1, 1) == ".") {
                 sub(/^\+?\./, "", s)
                 v = valid_domain(s, 1)
@@ -197,9 +228,19 @@ process_rules() {
             next
         }
 
-        nf = split(s, f, ",")
-        rtype = toupper(trim(f[1]))
+        # 情况 2：逻辑复合规则（AND / OR / NOT）
+        rtype = toupper(trim(substr(s, 1, idx - 1)))
         if (rtype in alias) rtype = alias[rtype]
+        if (rtype == "AND" || rtype == "OR" || rtype == "NOT") {
+            rest = trim(substr(s, idx + 1))
+            v = parse_logic_expr(rest)
+            if (v == "") { drop(raw, "畸形逻辑规则"); next }
+            print rtype "," v
+            next
+        }
+
+        # 情况 3：普通多列规则（剥离策略名，按需保留 no-resolve）
+        nf = split(s, f, ",")
         val = trim(f[2])
 
         if (val == "") {
@@ -320,10 +361,13 @@ save_group() {
 
     local output="$output_dir/${name}.txt"
     local sorted="$work_dir/sorted.tmp"
+    local old_sorted="$work_dir/old_sorted.tmp"
 
-    local valid_count dropped_count final_count dedup_count
+    local valid_count dropped_count skipped_count final_count dedup_count
     valid_count=$(wc -l < "$input")
     dropped_count=$(wc -l < "$drop_file")
+    skipped_count=$((raw_count - valid_count - dropped_count))
+    (( skipped_count < 0 )) && skipped_count=0
 
     if [[ "$dropped_count" -gt 0 ]]; then
         echo "  ⚠️  拦截畸形/不支持规则 ${dropped_count} 行（示例前 5 条）："
@@ -334,9 +378,12 @@ save_group() {
     final_count=$(wc -l < "$sorted")
     dedup_count=$((valid_count - final_count))
 
+    local stats="原始 $raw_count 行，注释/空行 $skipped_count 行，拦截 $dropped_count 行，去重 $dedup_count 条，最终 $final_count 条"
+
     if [[ -f "$output" ]]; then
-        if grep -vE '^(#|$)' "$output" | LC_ALL=C sort -u | cmp -s - "$sorted"; then
-            echo "⏭️  $name: 无变化 (原始 $raw_count 行，拦截 $dropped_count 行，去重 $dedup_count 条，最终 $final_count 条)"
+        LC_ALL=C awk '!/^(#|$)/' "$output" | LC_ALL=C sort -u > "$old_sorted"
+        if cmp -s "$old_sorted" "$sorted"; then
+            echo "⏭️  $name: 无变化 ($stats)"
             return 0
         else
             echo "📝 $name: 有更新"
@@ -355,7 +402,7 @@ save_group() {
         cat "$sorted"
     } > "$output"
 
-    echo "✅ $name: 原始 $raw_count 行，拦截 $dropped_count 行，去重 $dedup_count 条，最终 $final_count 条"
+    echo "✅ $name: $stats"
 }
 
 cleanup_removed_groups() {
