@@ -9,6 +9,7 @@ cache_dir="$work_dir/cache"
 temp_file="$work_dir/group.tmp"
 drop_file="$work_dir/dropped.tmp"
 
+declare -A active_groups=()
 group_name=""
 group_raw_count=0
 group_failed=false
@@ -34,7 +35,7 @@ process_rules() {
     local infile="$1"
     local drop_log="$2"
 
-    # 第一步：仅做编码/符号级预处理（BOM、CR、全角逗号、UTF-8 项目符号）
+    # 第一步：编码/符号级预处理（BOM、CR、全角逗号、UTF-8 项目符号）
     LC_ALL=C sed -E \
         -e '1s/^\xef\xbb\xbf//' \
         -e 's/\r$//' \
@@ -157,16 +158,13 @@ process_rules() {
         raw = $0
         s = raw
 
-        # 去除行尾注释与首尾空白
         sub(/[[:space:]]+(#|\/\/).*$/, "", s)
         s = trim(s)
 
-        # 跳过空行、注释、分割线与 YAML 容器头
         if (s == "" || s ~ /^(#|\/\/|;)/ || s ~ /^[#=*-]+$/ || s ~ /^(EOF|payload:|rules:)$/) {
             next
         }
 
-        # 去除 YAML 列表前缀与外层成对引号
         sub(/^[-*][[:space:]]+/, "", s)
         if ((substr(s, 1, 1) == sq && substr(s, length(s), 1) == sq) ||
             (substr(s, 1, 1) == "\"" && substr(s, length(s), 1) == "\"")) {
@@ -175,7 +173,6 @@ process_rules() {
         s = trim(s)
         if (s == "" || s ~ /^(#|\/\/|;)/) next
 
-        # 情况 1：纯文本裸规则（无逗号，来自 domain / ipcidr 源）
         if (index(s, ",") == 0) {
             if (substr(s, 1, 2) == "+." || substr(s, 1, 1) == ".") {
                 sub(/^\+?\./, "", s)
@@ -200,7 +197,6 @@ process_rules() {
             next
         }
 
-        # 情况 2：经典多列规则（剥离策略名，仅按需保留 no-resolve）
         nf = split(s, f, ",")
         rtype = toupper(trim(f[1]))
         if (rtype in alias) rtype = alias[rtype]
@@ -271,7 +267,6 @@ process_rules() {
             if (val ~ /[[:cntrl:]]/) { drop(raw, "含控制字符"); next }
             print rtype "," val
         } else {
-            # DOMAIN-REGEX / URL-REGEX / MATCH / FINAL / 畸形前缀等统一拦截
             drop(raw, "不支持类型:" rtype)
         }
     }
@@ -363,6 +358,27 @@ save_group() {
     echo "✅ $name: 原始 $raw_count 行，拦截 $dropped_count 行，去重 $dedup_count 条，最终 $final_count 条"
 }
 
+cleanup_removed_groups() {
+    local f fname
+    local removed_count=0
+
+    shopt -s nullglob
+    for f in "$output_dir"/*.txt; do
+        fname=$(basename -- "$f" .txt)
+        if [[ -z "${active_groups["$fname"]+x}" ]]; then
+            rm -f "$f"
+            echo "🗑️  删除已移除分组的旧文件：$f"
+            has_changes=true
+            removed_count=$((removed_count + 1))
+        fi
+    done
+    shopt -u nullglob
+
+    if [[ "$removed_count" -gt 0 ]]; then
+        echo "🧹 共清理 ${removed_count} 个已移除分组的旧文件"
+    fi
+}
+
 while IFS= read -r raw_line || [[ -n "$raw_line" ]]; do
     line=$(trim "$raw_line")
     [[ -z "$line" || "$line" == \#* ]] && continue
@@ -370,6 +386,12 @@ while IFS= read -r raw_line || [[ -n "$raw_line" ]]; do
     if [[ "$line" == \[*\] ]]; then
         [[ -n "$group_name" ]] && save_group "$group_name" "$temp_file" "$group_raw_count"
         group_name=$(trim "${line:1:${#line}-2}")
+        if [[ -z "$group_name" ]]; then
+            echo "⚠️  忽略空分组名"
+            continue
+        fi
+
+        active_groups["$group_name"]=1
         : > "$temp_file"
         : > "$drop_file"
         group_raw_count=0
@@ -405,6 +427,12 @@ done < "$source_list"
 
 echo ""
 echo "═══════════════════════════════════"
+if [[ "${#active_groups[@]}" -eq 0 ]]; then
+    echo "🚫 未在 $source_list 中解析到任何有效分组，中止流程"
+    has_errors=true
+elif [[ "$has_errors" != "true" ]]; then
+    cleanup_removed_groups
+fi
 echo "所有规则集处理完成"
 echo "═══════════════════════════════════"
 
