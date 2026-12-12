@@ -16,17 +16,32 @@ jobs:
       - name: Checkout Code
         uses: actions/checkout@v4
 
+      - name: Checkout existing release for diff
+        uses: actions/checkout@v4
+        continue-on-error: true
+        with:
+          ref: release
+          path: ruleset_txt
+
       - name: Generate RuleSets
+        id: gen
         run: |
+          rm -rf ruleset_txt/.git
           chmod +x generate_rules.sh
           ./generate_rules.sh
 
+      - name: Get current time
+        if: steps.gen.outputs.has_changes == 'true'
+        id: time
+        run: echo "TIME=$(TZ='Asia/Shanghai' date +'%Y-%m-%d %H:%M:%S')" >> "$GITHUB_OUTPUT"
+
       - name: Deploy to release branch
+        if: steps.gen.outputs.has_changes == 'true'
         uses: peaceiris/actions-gh-pages@v4
         with:
           github_token: ${{ secrets.GITHUB_TOKEN }}
           publish_branch: release
           publish_dir: ./ruleset_txt
           force_orphan: true
-          commit_message: "🔄 Auto update rulesets"
-          enable_jekyll: true 
+          commit_message: "🔄 Auto update rulesets at ${{ steps.time.outputs.TIME }}"
+          enable_jekyll: true
